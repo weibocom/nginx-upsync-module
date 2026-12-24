@@ -751,7 +751,9 @@ ngx_http_upsync_check_index(ngx_http_upsync_server_t *upsync_server)
             if (ngx_memcmp(state.headers[i][0], NGX_INDEX_HEADER, 
                            NGX_INDEX_HEADER_LEN) == 0) {
                 p = ngx_strchr(state.headers[i][1], '\r');
-                *p = '\0';
+                if (p != NULL) {
+                    *p = '\0';
+                }
                 index = ngx_strtoull((char *)state.headers[i][1], 
                                      (char **)NULL, 10);
                 break;
@@ -775,7 +777,9 @@ ngx_http_upsync_check_index(ngx_http_upsync_server_t *upsync_server)
             if (ngx_memcmp(state.headers[i][0], NGX_INDEX_ETCD_HEADER, 
                            NGX_INDEX_ETCD_HEADER_LEN) == 0) {
                 p = ngx_strchr(state.headers[i][1], '\r');
-                *p = '\0';
+                if (p != NULL) {
+                    *p = '\0';
+                }
                 index = ngx_strtoull((char *)state.headers[i][1], 
                                      (char **)NULL, 10);
                 break;
@@ -1828,7 +1832,7 @@ ngx_http_upsync_etcd_parse_json(void *data)
 
         if (action->valuestring != NULL) {
 
-            if (ngx_memcmp(action->valuestring, "get", 3) != 0) {
+            if (ngx_strncmp(action->valuestring, "get", 3) != 0) {
                 upsync_server->index = 0;
 
                 ngx_del_timer(&upsync_server->upsync_timeout_ev);
@@ -1902,7 +1906,9 @@ ngx_http_upsync_etcd_parse_json(void *data)
         upstream_conf->backup = 0;
 
         temp0 = cJSON_GetObjectItem(server_next, "value");
-        if (temp0 != NULL && ngx_strlen(temp0->valuestring) != 0) {
+        if (temp0 != NULL && temp0->valuestring != NULL
+            && ngx_strlen(temp0->valuestring) != 0)
+        {
 
             cJSON *sub_attribute = cJSON_Parse((char *)temp0->valuestring);
             if (sub_attribute == NULL) {
