@@ -85,6 +85,7 @@ typedef struct {
     ngx_msec_t                       upsync_interval;
 
     ngx_int_t                        upsync_lb;
+    ngx_uint_t                       points_owned;  /* chash table allocated here */
     ngx_uint_t                       strong_dependency;
 
     ngx_str_t                        upsync_send;
@@ -751,7 +752,9 @@ ngx_http_upsync_check_index(ngx_http_upsync_server_t *upsync_server)
             if (ngx_memcmp(state.headers[i][0], NGX_INDEX_HEADER, 
                            NGX_INDEX_HEADER_LEN) == 0) {
                 p = ngx_strchr(state.headers[i][1], '\r');
-                *p = '\0';
+                if (p != NULL) {
+                    *p = '\0';
+                }
                 index = ngx_strtoull((char *)state.headers[i][1], 
                                      (char **)NULL, 10);
                 break;
@@ -775,7 +778,9 @@ ngx_http_upsync_check_index(ngx_http_upsync_server_t *upsync_server)
             if (ngx_memcmp(state.headers[i][0], NGX_INDEX_ETCD_HEADER, 
                            NGX_INDEX_ETCD_HEADER_LEN) == 0) {
                 p = ngx_strchr(state.headers[i][1], '\r');
-                *p = '\0';
+                if (p != NULL) {
+                    *p = '\0';
+                }
                 index = ngx_strtoull((char *)state.headers[i][1], 
                                      (char **)NULL, 10);
                 break;
@@ -904,7 +909,8 @@ ngx_http_upsync_add_peers(ngx_cycle_t *cycle,
         peers->total_weight = w;
 
         if (upsync_server->upscf->upsync_lb == NGX_HTTP_LB_HASH_KETAMA) {
-            ngx_http_upsync_chash_init(uscf, peers);
+            ngx_http_upsync_chash_init(uscf,
+                                       &upsync_server->upscf->points_owned);
         }
     }
 
@@ -1023,6 +1029,14 @@ ngx_http_upsync_diff_filter(ngx_cycle_t *cycle,
     for (i = 0; i < len; i++) {
         upstream_conf = (ngx_http_upsync_conf_t *)ctx->upstream_conf.elts + i;
 
+        /* larger values wrap in total_weight and in the "%d" of the dump file */
+        upstream_conf->weight = ngx_min(upstream_conf->weight,
+                                        (ngx_int_t) NGX_MAX_INT32_VALUE);
+        upstream_conf->max_fails = ngx_min(upstream_conf->max_fails,
+                                           NGX_MAX_INT32_VALUE);
+        upstream_conf->fail_timeout = ngx_min(upstream_conf->fail_timeout,
+                                              (time_t) NGX_MAX_INT32_VALUE);
+
         for (peer = peers->peer, j = 0; peer; peer = peer->next, j++) {
             if (*(flags + j) == 1) {
                 continue;
@@ -1058,6 +1072,10 @@ ngx_http_upsync_diff_filter(ngx_cycle_t *cycle,
         del_upstream = ngx_array_push(&ctx->del_upstream);
         ngx_memzero(del_upstream, sizeof(*del_upstream));
         ngx_memcpy(&del_upstream->sockaddr, peer->name.data, peer->name.len);
+        del_upstream->weight = peer->weight;
+        del_upstream->max_fails = peer->max_fails;
+        del_upstream->fail_timeout = peer->fail_timeout;
+        del_upstream->down = peer->down;
     }
 
     *diff |= (ctx->add_upstream.nelts > 0);
@@ -1070,7 +1088,7 @@ static ngx_int_t
 ngx_http_upsync_del_peers(ngx_cycle_t *cycle,
     ngx_http_upsync_server_t *upsync_server)
 {
-    ngx_uint_t                     i, n=0, w=0, len;
+    ngx_uint_t                     i, n=0, w=0;
     ngx_array_t                   *servers;
     ngx_http_upstream_server_t    *server = NULL;
     ngx_http_upstream_rr_peer_t   *peer = NULL, *pre_peer = NULL;
@@ -1078,7 +1096,6 @@ ngx_http_upsync_del_peers(ngx_cycle_t *cycle,
     ngx_http_upstream_rr_peers_t  *peers = NULL;
     ngx_http_upstream_srv_conf_t  *uscf;
 
-    len = sizeof(struct sockaddr);
     uscf = upsync_server->uscf;
 
     if (ngx_http_upsync_need_exit()) {
@@ -1109,7 +1126,7 @@ ngx_http_upsync_del_peers(ngx_cycle_t *cycle,
         return NGX_ERROR;
     }
 
-    n = peers->number - servers->nelts;
+    n = peers->number;
     w = peers->total_weight;
 
     pre_peer = peers->peer;
@@ -1117,9 +1134,14 @@ ngx_http_upsync_del_peers(ngx_cycle_t *cycle,
         for (i = 0; i < servers->nelts; i++) {
 
             server = (ngx_http_upstream_server_t *)servers->elts + i;
-            if (ngx_memn2cmp((u_char *) peer->sockaddr,
-                             (u_char *) server->addrs->sockaddr,
-                             len, len) == 0)
+            /* one peer per entry: the one ngx_http_upsync_diff_filter() listed */
+            if (server->naddrs != 0
+                && peer->weight == (ngx_int_t) server->weight
+                && peer->max_fails == server->max_fails
+                && peer->fail_timeout == server->fail_timeout
+                && peer->down == server->down
+                && ngx_memn2cmp(peer->name.data, server->addrs->name.data,
+                                peer->name.len, server->addrs->name.len) == 0)
             {
 
 #if (NGX_HTTP_UPSTREAM_CHECK) 
@@ -1145,6 +1167,8 @@ ngx_http_upsync_del_peers(ngx_cycle_t *cycle,
                 }
 
                 w -= peer->weight;
+                n--;
+                server->naddrs = 0;
                 break;
             }
         }
@@ -1164,7 +1188,12 @@ ngx_http_upsync_del_peers(ngx_cycle_t *cycle,
     peers->total_weight = w;
 
     if (upsync_server->upscf->upsync_lb == NGX_HTTP_LB_HASH_KETAMA) {
-        ngx_http_upsync_del_chash_peer(uscf);
+        if (ngx_http_upsync_chash_init(uscf, &upsync_server->upscf->points_owned)
+            != NGX_OK)
+        {
+            /* the old points still refer to the deleted peers: keep them */
+            return NGX_ERROR;
+        }
     }
 
     ngx_http_upsync_event_init(del_peer, upsync_server);
@@ -1243,7 +1272,8 @@ ngx_http_upsync_replace_peers(ngx_cycle_t *cycle,
         }
 
         if (upsync_server->upscf->upsync_lb == NGX_HTTP_LB_HASH_KETAMA) {
-            ngx_http_upsync_chash_init(uscf, NULL);
+            ngx_http_upsync_chash_init(uscf,
+                                       &upsync_server->upscf->points_owned);
         }
 
         //ngx_pfree(cycle->pool, tmp_peer);  not free for causing address invalid.
@@ -1304,6 +1334,13 @@ ngx_http_upsync_consul_parse_json(void *data)
             }
 
             p = (u_char *)ngx_strrchr(temp1->valuestring, '/');
+            if (ngx_strlen(p + 1) >= NGX_SOCKADDRLEN) {
+                ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
+                              "upsync_parse_json: key too long");
+                cJSON_Delete(root);
+                return NGX_ERROR;
+            }
+
             upstream_conf = ngx_array_push(&ctx->upstream_conf);
             ngx_memzero(upstream_conf, sizeof(*upstream_conf));
             ngx_sprintf(upstream_conf->sockaddr, "%*s", ngx_strlen(p + 1), p + 1);
@@ -1319,6 +1356,13 @@ ngx_http_upsync_consul_parse_json(void *data)
 
             src.data = (u_char *)temp1->valuestring;
             src.len = ngx_strlen(temp1->valuestring);
+
+            if (ngx_base64_decoded_length(src.len) >= 1024) {
+                ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
+                              "upsync_parse_json: value too long");
+                cJSON_Delete(root);
+                return NGX_ERROR;
+            }
 
             if (dst.data == NULL) {
                 dst.data = ngx_pcalloc(ctx->pool, 1024);
@@ -1814,7 +1858,7 @@ ngx_http_upsync_etcd_parse_json(void *data)
 
         if (action->valuestring != NULL) {
 
-            if (ngx_memcmp(action->valuestring, "get", 3) != 0) {
+            if (ngx_strncmp(action->valuestring, "get", 3) != 0) {
                 upsync_server->index = 0;
 
                 ngx_del_timer(&upsync_server->upsync_timeout_ev);
@@ -1862,11 +1906,22 @@ ngx_http_upsync_etcd_parse_json(void *data)
             }
 
             p = (u_char *)ngx_strrchr(temp0->valuestring, '/');
+            if (ngx_strlen(p + 1) >= NGX_SOCKADDRLEN) {
+                ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
+                              "upsync_parse_json: key too long");
+                cJSON_Delete(root);
+                return NGX_ERROR;
+            }
+
             upstream_conf = ngx_array_push(&ctx->upstream_conf);
             ngx_memzero(upstream_conf, sizeof(*upstream_conf));
             ngx_sprintf(upstream_conf->sockaddr, "%*s", ngx_strlen(p + 1), p + 1);
         }
         temp0 = NULL;
+
+        if (upstream_conf == NULL) {
+            continue;
+        }
 
         /* default value, server attribute */
         upstream_conf->weight = 1;
@@ -1877,7 +1932,9 @@ ngx_http_upsync_etcd_parse_json(void *data)
         upstream_conf->backup = 0;
 
         temp0 = cJSON_GetObjectItem(server_next, "value");
-        if (temp0 != NULL && ngx_strlen(temp0->valuestring) != 0) {
+        if (temp0 != NULL && temp0->valuestring != NULL
+            && ngx_strlen(temp0->valuestring) != 0)
+        {
 
             cJSON *sub_attribute = cJSON_Parse((char *)temp0->valuestring);
             if (sub_attribute == NULL) {
@@ -3287,6 +3344,15 @@ ngx_http_upsync_del_delay_delete(ngx_event_t *event)
     }
     peer = delay_event->data;
 
+    /* a request or session is still served by one of these peers */
+    for (pre_peer = peer; pre_peer != NULL; pre_peer = pre_peer->next) {
+        if (pre_peer->conns != 0) {
+            t = ngx_random() % NGX_DELAY_DELETE + NGX_DELAY_DELETE;
+            ngx_add_timer(&delay_event->delay_delete_ev, t);
+            return;
+        }
+    }
+
     c = ngx_cycle->connections;
     conn_interval = ngx_cycle->connection_n / 30;
     if (!conn_interval) {
@@ -3304,7 +3370,7 @@ ngx_http_upsync_del_delay_delete(ngx_event_t *event)
             }
         }
 
-        if (r) {
+        if (r && r->signature == NGX_HTTP_MODULE) {
             if (r->start_sec < delay_event->start_sec) {
                 t = ngx_random() % NGX_DELAY_DELETE + NGX_DELAY_DELETE;
                 ngx_add_timer(&delay_event->delay_delete_ev, t);
@@ -3417,7 +3483,8 @@ ngx_http_status(http_parser *p, const char *buf, size_t len)
         return NGX_ERROR;
     }
 
-    ngx_memcpy(state.status, buf, len);
+    /* status[] holds only the start of the reason phrase ("OK", "Bad") */
+    ngx_memcpy(state.status, buf, ngx_min(len, sizeof(state.status)));
 
     return 0;
 }
@@ -3506,6 +3573,13 @@ ngx_http_body(http_parser *p, const char *buf, size_t len)
     if (p != parser) {
         ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
                       "ngx_http_body: parser argument is wrong");
+        return NGX_ERROR;
+    }
+
+    /* keep two zero bytes: the callers NUL-terminate at strlen() + 1 */
+    if (len > sizeof(state.http_body) - 2) {
+        ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0,
+                      "upsync: conf server response body too large");
         return NGX_ERROR;
     }
 
