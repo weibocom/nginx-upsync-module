@@ -139,6 +139,14 @@ static char *print_number(cJSON *item)
 	return str;
 }
 
+/* Are there four hex digits at s? Stops at the terminating null byte. */
+static int is_hex4(const char *s)
+{
+	int i;
+	for (i=0;i<4;i++) if (!isxdigit((unsigned char)s[i])) return 0;
+	return 1;
+}
+
 /* Parse the input text into an unescaped cstring, and populate item. */
 static const unsigned char firstByteMark[7] = { 0x00, 0x00, 0xC0, 0xE0, 0xF0, 0xF8, 0xFC };
 static const char *parse_string(cJSON *item,const char *str)
@@ -146,7 +154,7 @@ static const char *parse_string(cJSON *item,const char *str)
 	const char *ptr=str+1;char *ptr2;char *out;int len=0;unsigned uc,uc2;
 	if (*str!='\"') {ep=str;return 0;}	/* not a string! */
 	
-	while (*ptr!='\"' && *ptr && ++len) if (*ptr++ == '\\') ptr++;	/* Skip escaped quotes. */
+	while (*ptr!='\"' && *ptr && ++len) if (*ptr++ == '\\' && *ptr) ptr++;	/* Skip escaped quotes. */
 	
 	out=(char*)cJSON_malloc(len+1);	/* This is how long we need for the string, roughly. */
 	if (!out) return 0;
@@ -158,6 +166,7 @@ static const char *parse_string(cJSON *item,const char *str)
 		else
 		{
 			ptr++;
+			if (!*ptr) break;	/* the string ends in a backslash */
 			switch (*ptr)
 			{
 				case 'b': *ptr2++='\b';	break;
@@ -166,6 +175,7 @@ static const char *parse_string(cJSON *item,const char *str)
 				case 'r': *ptr2++='\r';	break;
 				case 't': *ptr2++='\t';	break;
 				case 'u':	 /* transcode utf16 to utf8. */
+					if (!is_hex4(ptr+1)) {cJSON_free(out);ep=str;return 0;}
 					sscanf(ptr+1,"%4x",&uc);ptr+=4;	/* get the unicode char. */
 
 					if ((uc>=0xDC00 && uc<=0xDFFF) || uc==0)	break;	/* check for invalid.	*/
@@ -173,6 +183,7 @@ static const char *parse_string(cJSON *item,const char *str)
 					if (uc>=0xD800 && uc<=0xDBFF)	/* UTF16 surrogate pairs.	*/
 					{
 						if (ptr[1]!='\\' || ptr[2]!='u')	break;	/* missing second-half of surrogate.	*/
+						if (!is_hex4(ptr+3)) {cJSON_free(out);ep=str;return 0;}
 						sscanf(ptr+3,"%4x",&uc2);ptr+=6;
 						if (uc2<0xDC00 || uc2>0xDFFF)		break;	/* invalid second-half of surrogate.	*/
 						uc=0x10000 + (((uc&0x3FF)<<10) | (uc2&0x3FF));
@@ -272,6 +283,10 @@ cJSON *cJSON_Parse(const char *value) {return cJSON_ParseWithOpts(value,0,0);}
 char *cJSON_Print(cJSON *item)				{return print_value(item,0,1);}
 char *cJSON_PrintUnformatted(cJSON *item)	{return print_value(item,0,0);}
 
+/* Arrays and objects are parsed recursively: bound the nesting. */
+#define CJSON_MAX_DEPTH 100
+static int parse_depth;
+
 /* Parser core - when encountering text, process appropriately. */
 static const char *parse_value(cJSON *item,const char *value)
 {
@@ -281,8 +296,8 @@ static const char *parse_value(cJSON *item,const char *value)
 	if (!strncmp(value,"true",4))	{ item->type=cJSON_True; item->valueint=1;	return value+4; }
 	if (*value=='\"')				{ return parse_string(item,value); }
 	if (*value=='-' || (*value>='0' && *value<='9'))	{ return parse_number(item,value); }
-	if (*value=='[')				{ return parse_array(item,value); }
-	if (*value=='{')				{ return parse_object(item,value); }
+	if (*value=='[')				{ if (parse_depth>=CJSON_MAX_DEPTH) {ep=value;return 0;} parse_depth++; value=parse_array(item,value); parse_depth--; return value; }
+	if (*value=='{')				{ if (parse_depth>=CJSON_MAX_DEPTH) {ep=value;return 0;} parse_depth++; value=parse_object(item,value); parse_depth--; return value; }
 
 	ep=value;return 0;	/* failure. */
 }
@@ -499,7 +514,7 @@ static char *print_object(cJSON *item,int depth,int fmt)
 /* Get Array size/item / object item. */
 int    cJSON_GetArraySize(cJSON *array)							{cJSON *c=array->child;int i=0;while(c)i++,c=c->next;return i;}
 cJSON *cJSON_GetArrayItem(cJSON *array,int item)				{cJSON *c=array->child;  while (c && item>0) item--,c=c->next; return c;}
-cJSON *cJSON_GetObjectItem(cJSON *object,const char *string)	{cJSON *c=object->child; while (c && cJSON_strcasecmp(c->string,string)) c=c->next; return c;}
+cJSON *cJSON_GetObjectItem(cJSON *object,const char *string)	{cJSON *c=object?object->child:0; while (c && cJSON_strcasecmp(c->string,string)) c=c->next; return c;}
 
 /* Utility for array list handling. */
 static void suffix_object(cJSON *prev,cJSON *item) {prev->next=item;item->prev=prev;}
